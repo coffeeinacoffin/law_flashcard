@@ -50,6 +50,7 @@ textarea,input,select{font-family:inherit;outline:none}
 
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
 <script>
 const FB={apiKey:"AIzaSyCjgbJB0LIqDKCwp11I-0QfzmbMQmT1V_E",authDomain:"myplanner-b1954.firebaseapp.com",projectId:"myplanner-b1954",storageBucket:"myplanner-b1954.firebasestorage.app",messagingSenderId:"989178592123",appId:"1:989178592123:web:63b3b9d77f75674f229bde"};
 firebase.initializeApp(FB);
@@ -1197,7 +1198,29 @@ function render(){
   var fn=screens[S.screen];if(fn)app.appendChild(fn());
 }
 
-loadAll();
+
+// ── 로그인 (Firebase Auth) ── 추가됨
+(function(){
+  var box=document.createElement("div");
+  box.id="login-gate";
+  box.style.cssText="position:fixed;inset:0;z-index:99999;display:none;align-items:center;justify-content:center;background:#f8fafc";
+  box.innerHTML='<div style="text-align:center;padding:24px"><div style="font-size:40px;margin-bottom:12px">🔒</div><p style="margin:0 0 16px;color:#334155">기록을 보려면 로그인해 줘</p><button id="login-btn" style="padding:12px 20px;border:none;border-radius:12px;background:#4f46e5;color:#fff;font-size:15px;cursor:pointer">Google로 로그인</button><p id="login-err" style="margin-top:12px;color:#dc2626;font-size:13px"></p></div>';
+  document.body.appendChild(box);
+  document.getElementById("login-btn").onclick=function(){
+    var pr=new firebase.auth.GoogleAuthProvider();
+    firebase.auth().signInWithPopup(pr).catch(function(e){
+      if(e.code==="auth/popup-blocked"||e.code==="auth/operation-not-supported-in-this-environment"){return firebase.auth().signInWithRedirect(pr);}
+      document.getElementById("login-err").textContent="로그인 실패: "+(e.code||e.message);
+    });
+  };
+  window.__showLogin=function(show){box.style.display=show?"flex":"none";};
+})();
+
+var _started=false;
+firebase.auth().onAuthStateChanged(function(user){
+  if(user){window.__showLogin(false);if(!_started){_started=true;loadAll();}}
+  else{_started=false;clearListeners();window.__showLogin(true);}
+});
 </script>
 </body>
 </html>

@@ -142,12 +142,12 @@ function addDailyExtra(n){try{localStorage.setItem(DAILY_EXTRA_KEY,JSON.stringif
 function todayDoneCount(){var t=todayStr();return S.cards.filter(function(c){var p=S.progress[c.id];return p&&p.lastAttempt===t}).length}
 function todayLimit(){return getDailyCap()+getDailyExtra()}
 function dailyRemaining(){return Math.max(0,todayLimit()-todayDoneCount())}
-function getStudyMode(){try{return localStorage.getItem(STUDY_MODE_KEY)==="type"?"type":"recall"}catch(e){return"recall"}}
+function getStudyMode(){try{var m=localStorage.getItem(STUDY_MODE_KEY);return m==="type"||m==="blank"?m:"recall"}catch(e){return"recall"}}
 function setStudyMode(m){try{localStorage.setItem(STUDY_MODE_KEY,m)}catch(e){}render()}
 let APIKEY=localStorage.getItem(APIKEY_STORE)||"";
 
 // ── 앱 상태
-let S={cards:[],progress:{},studyLog:{},screen:"loading",session:null,memo:null,editCard:null,loading:true,statsTab:"calendar",manageFilter:null};
+let S={cards:[],progress:{},studyLog:{},kp:{},screen:"loading",session:null,memo:null,editCard:null,loading:true,statsTab:"calendar",manageFilter:null};
 function set(p){Object.assign(S,p);render()}
 
 // ── Firestore
@@ -183,8 +183,13 @@ async function loadAll(){
     var lSnap=await db.collection("flashcard").doc(DOC_LOG).get();
     S.progress=pSnap.exists?(pSnap.data().progress||{}):{};
     S.studyLog=lSnap.exists?(lSnap.data().log||{}):{};
+    try{var kSnap=await db.collection("flashcard").doc(DOC_KP).get();S.kp=kSnap.exists?(kSnap.data().phrases||{}):{}}catch(e){S.kp={}}
     set({loading:false,screen:APIKEY?"home":"apikey"});
     clearListeners();
+    _unsubs.push(db.collection("flashcard").doc(DOC_KP).onSnapshot(function(doc){
+      S.kp=doc.exists?(doc.data().phrases||{}):{};
+      if(S.screen!=="add")render();
+    },function(e){console.warn(e)}));
     _unsubs.push(db.collection("flashcard").doc(DOC_CARDS).onSnapshot(function(doc){
       if(!doc.exists)return;
       if(S.screen==="add"||S.screen==="study"||S.screen==="audio")return;
@@ -291,6 +296,51 @@ function pickCards(cards,prog,size){
     i++;if(i>types.length*30)break;
   }
   return due.filter(function(c){return sel.has(c.id)}).sort(function(){return Math.random()-.5});
+}
+
+// ── 중요 어구 (어절 빈칸용)
+// 1) hyo가 정답에 **표시**한 어구: 카드의 keyPhrases (keySource "mark")
+// 2) 표시 없는 카드: Claude가 공부기록 커넥터로 골라 flashcard/flashcard_keyphrases 문서에 저장 (앱은 읽기만)
+var DOC_KP="flashcard_keyphrases";
+function parseMarks(text){
+  var phrases=[];var plain=String(text||"").replace(/\*\*([^*\n]+?)\*\*/g,function(m,p1){var t=p1.trim();if(t&&phrases.indexOf(t)<0)phrases.push(t);return p1});
+  return{answer:plain,phrases:phrases};
+}
+function cardMarked(c){return c&&c.keySource==="mark"&&Array.isArray(c.keyPhrases)&&c.keyPhrases.length>0}
+// 지금 정답 안에 실제로 있는 어구만
+function phrasesOf(c){
+  if(!c)return[];var a=String(c.answer||"");
+  var src=cardMarked(c)?c.keyPhrases:((S.kp&&S.kp[c.id]&&Array.isArray(S.kp[c.id].p))?S.kp[c.id].p:[]);
+  return src.filter(function(p){return p&&a.indexOf(p)>=0});
+}
+function kpDone(c){if(cardMarked(c))return true;var e=S.kp&&S.kp[c.id];return!!(e&&Array.isArray(e.p)&&(e.p.length===0||phrasesOf(c).length>0))}
+function wrapMarks(card){
+  var a=String(card.answer||"");var segs=phraseSegments(a,phrasesOf(card));
+  if(!segs.some(function(x){return x.k>=0}))return a;
+  return segs.map(function(x){return x.k>=0?"**"+x.t+"**":x.t}).join("");
+}
+// 정답을 [{t:문자열,k:어구번호 또는 -1}] 조각으로 나눔 (각 어구는 처음 나오는 곳, 겹치면 건너뜀)
+function phraseSegments(answer,phrases){
+  var a=String(answer||"");var hits=[];
+  (phrases||[]).forEach(function(ph,i){if(!ph)return;var at=a.indexOf(ph);if(at>=0)hits.push({s:at,e:at+ph.length,k:i})});
+  hits.sort(function(x,y){return x.s-y.s});
+  var out=[],pos=0,n=0;
+  hits.forEach(function(h){if(h.s<pos)return;if(h.s>pos)out.push({t:a.slice(pos,h.s),k:-1});out.push({t:a.slice(h.s,h.e),k:n++});pos=h.e});
+  if(pos<a.length)out.push({t:a.slice(pos),k:-1});
+  return out;
+}
+function hasKeyPhrases(c){return phrasesOf(c).length>0}
+function answerEl(card,mode){
+  // mode: "blank"=어구 가리기, "show"=어구 강조
+  var segs=phraseSegments(card.answer,phrasesOf(card));
+  var box=el("p",{style:{fontSize:"13px",color:"#1e1b4b",whiteSpace:"pre-wrap",lineHeight:"1.8"}});
+  var nums="①②③④⑤";
+  segs.forEach(function(x){
+    if(x.k<0){box.appendChild(document.createTextNode(x.t));return}
+    if(mode==="blank")box.appendChild(el("span",{style:{background:"#e0e7ff",color:"#4f46e5",borderRadius:"6px",padding:"1px 6px",fontWeight:"800",whiteSpace:"nowrap"}},nums.charAt(x.k)+" "+"＿".repeat(Math.max(3,Math.min(10,Math.round(x.t.length/2))))));
+    else box.appendChild(el("span",{style:{background:"#fef08a",color:"#1e1b4b",borderRadius:"4px",padding:"0 2px",fontWeight:"800"}},x.t));
+  });
+  return box;
 }
 
 // ── AI 채점
@@ -402,7 +452,7 @@ function gradeRecall(grade){
   s.idx++;s.revealed=false;s.showHint=false;s.grading=false;render();
 }
 document.addEventListener("keydown",function(e){
-  if(S.screen!=="study"||!S.session||S.session.mode!=="recall")return;
+  if(S.screen!=="study"||!S.session||(S.session.mode!=="recall"&&S.session.mode!=="blank"))return;
   var t=e.target&&e.target.tagName;if(t==="INPUT"||t==="TEXTAREA")return;
   var s=S.session;
   if(!s.revealed&&(e.key===" "||e.key==="Enter")){e.preventDefault();revealAnswer();return}
@@ -422,13 +472,21 @@ function logStudy(correct,total,subject){
   debouncedSave();
 }
 function saveCard(fd){
+  fd=Object.assign({},fd);var pm=parseMarks(fd.answer);fd.answer=pm.answer;
   set({loading:true});
   if(S.editCard&&S.editCard.id&&S.cards.find(function(c){return c.id===S.editCard.id})){
     var i=S.cards.findIndex(function(c){return c.id===S.editCard.id});
-    if(i>=0)S.cards[i]=Object.assign({},S.cards[i],fd);
+    if(i>=0){
+      var nc=Object.assign({},S.cards[i],fd);
+      if(pm.phrases.length){nc.keyPhrases=pm.phrases;nc.keySource="mark";nc.keyAt=todayStr()}
+      else{delete nc.keyPhrases;delete nc.keySource;delete nc.keyAt}
+      S.cards[i]=nc;
+    }
     toast("✅ 문제 수정 완료");
   }else{
-    S.cards.push(Object.assign({id:"card_"+Date.now(),starred:false},fd));
+    var nw=Object.assign({id:"card_"+Date.now(),starred:false,createdAt:todayStr()},fd);
+    if(pm.phrases.length){nw.keyPhrases=pm.phrases;nw.keySource="mark";nw.keyAt=todayStr()}
+    S.cards.push(nw);
     toast("✅ 문제 추가 완료");
   }
   debouncedSave();set({screen:"manage",editCard:null,loading:false});
@@ -459,7 +517,10 @@ async function importCSV(file){
     var v=cols.map(function(c){return c.replace(/^"|"$/g,"").replace(/""/g,'"')});
     if(!v[0]||!v[1])return;
     // 7열(과목 포함) 또는 6열(기존) 모두 지원
-    newCards.push({id:"card_"+Date.now()+"_"+Math.random(),question:v[0],answer:v[1],type:v[2]||"기타",subject:v[3]==="민법"?"민사법":(v[3]||"민사법"),keywords:v[4]||"",explanation:v[5]||"",hint:v[6]||"",starred:false});
+    var pmc=parseMarks(v[1]);
+    var nc={id:"card_"+Date.now()+"_"+Math.random(),createdAt:todayStr(),question:v[0],answer:pmc.answer,type:v[2]||"기타",subject:v[3]==="민법"?"민사법":(v[3]||"민사법"),keywords:v[4]||"",explanation:v[5]||"",hint:v[6]||"",starred:false};
+    if(pmc.phrases.length){nc.keyPhrases=pmc.phrases;nc.keySource="mark";nc.keyAt=todayStr()}
+    newCards.push(nc);
   });
   S.cards=S.cards.concat(newCards);debouncedSave();
   toast("✅ "+newCards.length+"개 문제 가져오기 완료");render();
@@ -847,8 +908,8 @@ function renderMemoSelect(){
 // ── 화면들
 function renderStudyModeToggle(){
   var cur=getStudyMode();
-  var opts=[["recall","🧠","떠올리기","답 보고 3초 자기채점"],["type","✍️","타이핑","답 쓰고 AI 채점"]];
-  return el("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"8px",background:"#f1f5f9",borderRadius:"16px",padding:"5px",marginBottom:"12px"}},opts.map(function(o){
+  var opts=[["recall","🧠","떠올리기","답 보고 자기채점"],["blank","🧩","어절 빈칸","중요 어구만 가림"],["type","✍️","타이핑","답 쓰고 AI 채점"]];
+  return el("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:"6px",background:"#f1f5f9",borderRadius:"16px",padding:"5px",marginBottom:"12px"}},opts.map(function(o){
     var on=cur===o[0];
     return el("button",{style:{borderRadius:"12px",padding:"10px 6px",background:on?"#fff":"transparent",color:on?"#4f46e5":"#94a3b8",boxShadow:on?"0 2px 8px rgba(0,0,0,.12)":"none",display:"flex",flexDirection:"column",alignItems:"center",gap:"2px",border:"none",cursor:"pointer"},onClick:function(){setStudyMode(o[0])}},[
       el("div",{style:{fontSize:"15px",fontWeight:"800"}},o[1]+" "+o[2]),
@@ -974,15 +1035,17 @@ function renderStudy(){
   ]));
   ch.push(p(card.question,{color:"#1e293b",fontSize:"15px",lineHeight:"1.7",fontWeight:"500",marginBottom:"18px",whiteSpace:"pre-wrap"}));
   if(s.showHint&&card.hint)ch.push(el("div",{style:{background:"#fffbeb",border:"1px solid #fde68a",borderRadius:"14px",padding:"10px 14px",marginBottom:"12px",fontSize:"13px",color:"#92400e"}},"💡 "+card.hint));
-  if(s.mode==="recall"){
+  var selfMode=s.mode==="recall"||s.mode==="blank";var useBlank=s.mode==="blank"&&hasKeyPhrases(card);
+  if(selfMode){
     if(!s.revealed){
-      ch.push(p("머릿속으로 답을 떠올려 봐. 다 못 떠올라도 괜찮아.",{fontSize:"12px",color:"#94a3b8",textAlign:"center",marginBottom:"10px"}));
+      if(useBlank)ch.push(el("div",{style:{background:"#f5f3ff",border:"1px dashed #c4b5fd",borderRadius:"14px",padding:"14px",marginBottom:"12px"}},[p("🧩 빈칸에 들어갈 어구를 떠올려 봐",{fontSize:"11px",fontWeight:"700",color:"#7c3aed",marginBottom:"4px"}),answerEl(card,"blank")]));
+      else ch.push(p(s.mode==="blank"?"이 카드는 아직 중요 어구가 없어서 통째로 떠올리기로 나와.":"머릿속으로 답을 떠올려 봐. 다 못 떠올라도 괜찮아.",{fontSize:"12px",color:"#94a3b8",textAlign:"center",marginBottom:"10px"}));
       var rrow=el("div",{style:{display:"flex",gap:"8px"}});
       if(card.hint)rrow.appendChild(el("button",{style:{background:"#fffbeb",color:"#92400e",border:"none",borderRadius:"14px",padding:"11px 14px",fontSize:"13px",fontWeight:"700",cursor:"pointer",whiteSpace:"nowrap"},onClick:function(){s.showHint=!s.showHint;render()}},"💡 힌트"));
       rrow.appendChild(btn("👀 답 보기","#4f46e5","#fff",revealAnswer,{flex:"1",borderRadius:"14px"}));
       ch.push(rrow);
     }else{
-      ch.push(el("div",{style:{background:"#eef2ff",border:"1px solid #c7d2fe",borderRadius:"14px",padding:"14px",marginBottom:"12px"}},[p("📋 모범답안",{fontSize:"11px",fontWeight:"700",color:"#4f46e5",marginBottom:"4px"}),p(card.answer,{fontSize:"13px",color:"#1e1b4b",whiteSpace:"pre-wrap"})]));
+      ch.push(el("div",{style:{background:"#eef2ff",border:"1px solid #c7d2fe",borderRadius:"14px",padding:"14px",marginBottom:"12px"}},[p("📋 모범답안",{fontSize:"11px",fontWeight:"700",color:"#4f46e5",marginBottom:"4px"}),answerEl(card,"show")]));
       if(card.explanation)ch.push(el("div",{style:{background:"#f8fafc",borderRadius:"14px",padding:"14px",marginBottom:"14px"}},[p("📖 해설",{fontSize:"11px",fontWeight:"700",color:"#64748b",marginBottom:"4px"}),linkify(card.explanation,{fontSize:"13px",color:"#374151",lineHeight:"1.6",display:"block"})]));
       ch.push(p("얼마나 떠올랐어?",{textAlign:"center",fontSize:"12px",color:"#94a3b8",marginBottom:"10px"}));
       ch.push(el("div",{style:{display:"flex",gap:"8px"}},[
@@ -993,7 +1056,7 @@ function renderStudy(){
       ch.push(p("기억남은 암기 횟수 +1, 애매는 조금 뒤에, 모름은 내일 다시 나와",{textAlign:"center",fontSize:"11px",color:"#cbd5e1",marginTop:"8px"}));
     }
   }
-  if(s.mode!=="recall"&&!s.answered){
+  if(!selfMode&&!s.answered){
     var ta=el("textarea",{className:"inp",rows:"4",placeholder:"답변을 입력하세요... (Cmd+Enter 제출)",style:{resize:"none",marginBottom:"10px",lineHeight:"1.6"}});
     ta.value=s.userInput;
     var sb=el("button",{className:"btn",style:{background:s.userInput.trim()?"#4f46e5":"#c7d2fe",color:"#fff",flex:"1",borderRadius:"14px"},onClick:submitAnswer},s.judging?"채점 중...":"제출");
@@ -1132,7 +1195,11 @@ function renderManage(){
       el("button",{style:{background:"#f1f5f9",border:"none",borderRadius:"10px",padding:"8px 14px",fontSize:"13px",fontWeight:"700",cursor:"pointer"},onClick:function(){set({screen:"home"})}},"← 뒤로"),
       el("h2",{style:{fontSize:"18px",fontWeight:"800",color:"#1e293b",flex:"1"}},"문제 관리")
     ]),
-    toolbar,subjTabWrap,typeTabWrap,searchInp,countEl,listWrap
+    toolbar,(function(){var tot=S.cards.length,mk=S.cards.filter(cardMarked).length,ok=S.cards.filter(kpDone).length;
+      return el("div",{style:{background:"#f8fafc",borderRadius:"12px",padding:"8px 12px",marginBottom:"10px",fontSize:"12px",color:"#64748b"}},[
+        el("div",{style:{fontWeight:"700",color:"#334155"}},"🧩 중요 어구 "+ok+"/"+tot+"장 (네 표시 "+mk+" · Claude "+(ok-mk)+")"),
+        el("div",{style:{fontSize:"11px",marginTop:"2px"}},ok<tot?"표시 없는 "+(tot-ok)+"장은 그날 밤 Claude가 골라 채워":"모든 카드에 어구가 있어")
+      ])})(),subjTabWrap,typeTabWrap,searchInp,countEl,listWrap
   ]);
   card.style.maxWidth="520px";card.style.margin="auto";
   return div("page gbg",[card]);
@@ -1141,7 +1208,7 @@ function renderManage(){
 function renderAddEdit(){
   var isEdit=!!(S.editCard&&S.editCard.id&&S.cards.find(function(c){return c.id===S.editCard.id}));
   var c=S.editCard||{};
-  var form={question:c.question||"",answer:c.answer||"",type:c.type||"판례",subject:c.subject||"민법",keywords:c.keywords||"",explanation:c.explanation||"",hint:c.hint||""};
+  var form={question:c.question||"",answer:wrapMarks(c),type:c.type||"판례",subject:c.subject==="민법"?"민사법":(c.subject||"민사법"),keywords:c.keywords||"",explanation:c.explanation||"",hint:c.hint||""};
   function field(label,key,multi,rows){
     var wrap=el("div",{style:{marginBottom:"12px"}});
     wrap.appendChild(el("label",{style:{fontSize:"12px",fontWeight:"700",color:"#64748b",display:"block",marginBottom:"4px"}},label));
@@ -1178,7 +1245,7 @@ function renderAddEdit(){
   kwWrap.appendChild(kwInp);kwWrap.appendChild(kwDrop);
   var card=div("card",[
     el("div",{style:{display:"flex",alignItems:"center",gap:"10px",marginBottom:"20px"}},[el("span",{style:{fontSize:"22px"}},isEdit?"✏️":"➕"),el("h2",{style:{fontSize:"18px",fontWeight:"800",color:"#1e293b",flex:"1"}},isEdit?"문제 수정":"새 문제 추가")]),
-    subjWrap,field("문제 (앞면)","question",true,3),field("정답 (뒷면)","answer",true,4),typeWrap,kwWrap,
+    subjWrap,field("문제 (앞면)","question",true,3),field("정답 (뒷면)","answer",true,4),p("💡 답안에 그대로 쓸 어구는 **이렇게** 감싸면 빈칸 모드에서 가려져. 안 감싸면 그날 밤 Claude가 골라 줘.",{fontSize:"11px",color:"#94a3b8",marginTop:"-6px",marginBottom:"12px"}),typeWrap,kwWrap,
     field("해설","explanation",true,3),field("힌트","hint"),
     btn(isEdit?"수정 완료":"문제 추가","#7c3aed","#fff",function(){if(!form.question.trim()||!form.answer.trim()){toast("문제와 정답은 필수입니다.");return}saveCard(form)},{borderRadius:"14px",marginBottom:"8px"}),
     btn("취소","#f1f5f9","#374151",function(){set({screen:isEdit?"manage":"home",editCard:null})},{borderRadius:"14px",fontSize:"13px"})
@@ -1271,7 +1338,7 @@ function renderTodayDone(){
 function renderDone(){
   var s=S.session;var cards=s?s.cards:[];var correct=s?s.sessionCorrect||0:0;var pct=cards.length?(correct/cards.length)*100:0;
   var thumbs=calcThumbs();var left=dailyRemaining();var g=s&&s.grades;
-  var summary=s&&s.mode==="recall"&&g?"기억남 "+(g.good||0)+" · 애매 "+(g.vague||0)+" · 모름 "+(g.again||0):cards.length+"문제 중 "+correct+"문제 정답 ("+Math.round(pct)+"%)";
+  var summary=s&&(s.mode==="recall"||s.mode==="blank")&&g?"기억남 "+(g.good||0)+" · 애매 "+(g.vague||0)+" · 모름 "+(g.again||0):cards.length+"문제 중 "+correct+"문제 정답 ("+Math.round(pct)+"%)";
   var card=div("card card-sm",[
     p(pct>=80?"🏆":pct>=50?"👍":"📚",{fontSize:"60px",marginBottom:"8px"}),
     el("h2",{style:{fontSize:"22px",fontWeight:"800",color:"#1e293b",marginBottom:"6px"}},"세션 완료!"),

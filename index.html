@@ -147,7 +147,7 @@ function setStudyMode(m){try{localStorage.setItem(STUDY_MODE_KEY,m)}catch(e){}re
 let APIKEY=localStorage.getItem(APIKEY_STORE)||"";
 
 // ── 앱 상태
-let S={cards:[],progress:{},studyLog:{},kp:{},screen:"loading",session:null,memo:null,editCard:null,loading:true,statsTab:"calendar",manageFilter:null};
+let S={cards:[],progress:{},studyLog:{},kp:{},spoken:{},screen:"loading",session:null,memo:null,editCard:null,loading:true,statsTab:"calendar",manageFilter:null};
 function set(p){Object.assign(S,p);render()}
 
 // ── Firestore
@@ -184,11 +184,16 @@ async function loadAll(){
     S.progress=pSnap.exists?(pSnap.data().progress||{}):{};
     S.studyLog=lSnap.exists?(lSnap.data().log||{}):{};
     try{var kSnap=await db.collection("flashcard").doc(DOC_KP).get();S.kp=kSnap.exists?(kSnap.data().phrases||{}):{}}catch(e){S.kp={}}
+    try{var spSnap=await db.collection("flashcard").doc(DOC_SPOKEN).get();S.spoken=spSnap.exists?(spSnap.data().spoken||{}):{}}catch(e){S.spoken={}}
     set({loading:false,screen:APIKEY?"home":"apikey"});
     clearListeners();
     _unsubs.push(db.collection("flashcard").doc(DOC_KP).onSnapshot(function(doc){
       S.kp=doc.exists?(doc.data().phrases||{}):{};
-      if(S.screen!=="add")render();
+      if(QUIET_SCREENS.indexOf(S.screen)<0)render();
+    },function(e){console.warn(e)}));
+    _unsubs.push(db.collection("flashcard").doc(DOC_SPOKEN).onSnapshot(function(doc){
+      S.spoken=doc.exists?(doc.data().spoken||{}):{};
+      if(QUIET_SCREENS.indexOf(S.screen)<0)render();
     },function(e){console.warn(e)}));
     _unsubs.push(db.collection("flashcard").doc(DOC_CARDS).onSnapshot(function(doc){
       if(!doc.exists)return;
@@ -302,6 +307,16 @@ function pickCards(cards,prog,size){
 // 1) hyo가 정답에 **표시**한 어구: 카드의 keyPhrases (keySource "mark")
 // 2) 표시 없는 카드: Claude가 공부기록 커넥터로 골라 flashcard/flashcard_keyphrases 문서에 저장 (앱은 읽기만)
 var DOC_KP="flashcard_keyphrases";
+// 🌙 audio only용 읽기용 문장: flashcard/flashcard_spoken 문서 {spoken:{카드id:{q,a,x,h,by,at}}}
+// h = 만들 때 원문(문제|정답|해설)의 해시. 원문이 바뀌면 안 맞아서 규칙 변환으로 읽고, Claude가 다시 만듦
+var DOC_SPOKEN="flashcard_spoken";
+var QUIET_SCREENS=["add","study","audio"]; // 입력·학습·재생 중엔 다시 그리지 않음
+function cardHash(c){
+  var t=String(c.question||"")+"\u241F"+String(c.answer||"")+"\u241F"+String(c.explanation||"");
+  var h=0x811c9dc5;for(var i=0;i<t.length;i++){h^=t.charCodeAt(i);h=Math.imul(h,0x01000193)>>>0}
+  return("0000000"+h.toString(16)).slice(-8);
+}
+function spokenOf(c){var e=S.spoken&&S.spoken[c.id];return(e&&e.h===cardHash(c))?e:null}
 function parseMarks(text){
   var phrases=[];var plain=String(text||"").replace(/\*\*([^*\n]+?)\*\*/g,function(m,p1){var t=p1.trim();if(t&&phrases.indexOf(t)<0)phrases.push(t);return p1});
   return{answer:plain,phrases:phrases};
@@ -472,7 +487,7 @@ function logStudy(correct,total,subject){
   debouncedSave();
 }
 function saveCard(fd){
-  fd=Object.assign({},fd);var pm=parseMarks(fd.answer);fd.answer=pm.answer;
+  fd=Object.assign({},fd);var sp=fd._spoken;delete fd._spoken;var pm=parseMarks(fd.answer);fd.answer=pm.answer;var savedId=null;
   set({loading:true});
   if(S.editCard&&S.editCard.id&&S.cards.find(function(c){return c.id===S.editCard.id})){
     var i=S.cards.findIndex(function(c){return c.id===S.editCard.id});
@@ -480,16 +495,26 @@ function saveCard(fd){
       var nc=Object.assign({},S.cards[i],fd);
       if(pm.phrases.length){nc.keyPhrases=pm.phrases;nc.keySource="mark";nc.keyAt=todayStr()}
       else{delete nc.keyPhrases;delete nc.keySource;delete nc.keyAt}
-      S.cards[i]=nc;
+      S.cards[i]=nc;savedId=nc.id;
     }
     toast("✅ 문제 수정 완료");
   }else{
     var nw=Object.assign({id:"card_"+Date.now(),starred:false,createdAt:todayStr()},fd);
     if(pm.phrases.length){nw.keyPhrases=pm.phrases;nw.keySource="mark";nw.keyAt=todayStr()}
-    S.cards.push(nw);
+    S.cards.push(nw);savedId=nw.id;
     toast("✅ 문제 추가 완료");
   }
+  if(sp&&sp.changed&&savedId)saveSpoken(savedId,sp);
   debouncedSave();set({screen:"manage",editCard:null,loading:false});
+  return savedId;
+}
+// 수정 화면 🔊 읽기용 칸을 고쳤을 때만 저장 (by:"me" = Claude가 덮어쓰지 않음)
+function saveSpoken(id,sp){
+  var c=S.cards.find(function(x){return x.id===id});if(!c)return;
+  var upd={};
+  if(!sp.q.trim()&&!sp.a.trim()&&!sp.x.trim())upd[id]=firebase.firestore.FieldValue.delete();
+  else upd[id]={q:sp.q.trim(),a:sp.a.trim(),x:sp.x.trim(),h:cardHash(c),by:"me",at:todayStr()};
+  db.collection("flashcard").doc(DOC_SPOKEN).set({spoken:upd},{merge:true}).catch(function(e){console.error(e);toast("읽기용 문장 저장 오류: "+e.message)});
 }
 function removeCard(id){
   if(!confirm("이 문제를 삭제하시겠습니까?"))return;
@@ -602,6 +627,7 @@ var AUDIO_PREF_KEY="law_fc_audio_pref";
 var MEMO_MODE_KEY="law_fc_memo_mode";
 var TTS_COL="tts_audio";
 var TTS_VOICE="ko-KR-SunHiNeural";
+var TTS_GEN=2; // 음성 세대 표시: 읽기용 문장 버전부터 2. 이 값이 없는 예전 음성은 정리 버튼으로 지울 수 있음
 var TTS_FMT="audio-24khz-48kbitrate-mono-mp3";
 function loadAudioPref(){var d={timer:30,gapQA:3,gapCard:2,rate:0.9,exp:true,showText:true};try{return Object.assign(d,JSON.parse(localStorage.getItem(AUDIO_PREF_KEY)||"{}"))}catch(e){return d}}
 function saveAudioPref(){try{localStorage.setItem(AUDIO_PREF_KEY,JSON.stringify(AP))}catch(e){}}
@@ -621,7 +647,31 @@ function ttsClean(s){
   s=s.replace(/\r/g,"").replace(/[ \t]+/g," ").replace(/\n{2,}/g,"\n").trim();
   return s;
 }
-function ttsAnswer(a){var t=String(a||"").trim();if(/^[Oo○◯]$/.test(t))return"오. 맞는 지문.";if(/^[Xx×✕]$/.test(t))return"엑스. 틀린 지문.";return ttsClean(t)}
+function ttsAnswer(a){var t=String(a||"").trim();if(/^[Oo○◯]$/.test(t))return"오, 맞는 지문이다.";if(/^[Xx×✕]$/.test(t))return"엑스, 틀린 지문이다.";return ttsPlain(t)}
+// 읽기용 문장이 아직 없는 카드: 개조식을 간단한 규칙으로 평서문에 가깝게 (뜻을 바꾸지 않는 치환만)
+var TTS_ABBR=[[/소이등/g,"소유권이전등기"],[/민집법/g,"민사집행법"],[/민소법/g,"민사소송법"],[/채대권/g,"채권자대위권"],[/손배/g,"손해배상"],[/(^|[\s(])소시(?=[\s.,)]|$)/g,"$1소멸시효"]];
+var TTS_KEEP=["포함","책임","위임","일임","신임","선임","해임","방임","전임","후임","연임","함께"];
+function ttsPlain(s){
+  s=ttsClean(s);if(!s)return s;
+  TTS_ABBR.forEach(function(r){s=s.replace(r[0],r[1])});
+  s=s.replace(/\(\s*O\s*\)/g," 된다").replace(/\(\s*X\s*\)/g," 되지 않는다");
+  s=s.replace(/([가-힣])\s?X(?=[\s.,;)\n]|$)/g,"$1 되지 않는다").replace(/([가-힣])\s?O(?=[\s.,;)\n]|$)/g,"$1 된다");
+  var ord=["첫째","둘째","셋째","넷째","다섯째","여섯째","일곱째"];
+  s=s.replace(/(^|\s)([ㄱ-ㅅ])\.\s*/g,function(m,b,ch){var i="ㄱㄴㄷㄹㅁㅂㅅ".indexOf(ch);return b+(i>=0?ord[i]+", ":m)});
+  s=s.replace(/\s\/\s|\s\/|\/\s/g,". ").replace(/\s\+\s/g,", 그리고 ").replace(/\svs\s/gi," 와 비교하면 ");
+  s=s.replace(/([가-힣]+)(?=[\s.,;)\n]|$)/g,function(w){
+    if(TTS_KEEP.some(function(k){return w.slice(-k.length)===k}))return w;
+    if(/있음$/.test(w))return w.replace(/있음$/,"있다");
+    if(/없음$/.test(w))return w.replace(/없음$/,"없다");
+    if(/아님$/.test(w))return w.replace(/아님$/,"아니다");
+    if(/않음$/.test(w))return w.replace(/않음$/,"않는다");
+    if(/됨$/.test(w))return w.replace(/됨$/,"된다");
+    if(/함$/.test(w)&&w.length>=2)return w.replace(/함$/,"한다");
+    if(/임$/.test(w)&&w.length>=2)return w.replace(/임$/,"이다");
+    return w;
+  });
+  return s;
+}
 function ssmlText(s){return escXml(s).replace(/\n+/g,'<break time="400ms"/>')}
 
 // ── Azure (토큰 재사용)
@@ -653,11 +703,11 @@ function fsFail(e){if(e&&(e.code==="permission-denied"||/permission/i.test(e.mes
 async function getClip(inner,rate,stat){
   var id=await sha(TTS_VOICE+"|"+rate+"|"+inner);
   if(_fsOK){
-    try{var snap=await db.collection(TTS_COL).doc(id).get();if(snap.exists&&snap.data().mp3){stat.server++;return snap.data().mp3.toUint8Array()}}catch(e){fsFail(e)}
+    try{var snap=await db.collection(TTS_COL).doc(id).get();if(snap.exists&&snap.data().mp3){stat.server++;if(snap.data().gen!==TTS_GEN)db.collection(TTS_COL).doc(id).set({gen:TTS_GEN},{merge:true}).catch(fsFail);return snap.data().mp3.toUint8Array()}}catch(e){fsFail(e)}
   }
   var u8=await azureSynth(inner,rate);stat.azure++;
   if(_fsOK&&u8.length<1000000){
-    db.collection(TTS_COL).doc(id).set({mp3:firebase.firestore.Blob.fromUint8Array(u8),voice:TTS_VOICE,rate:rate,bytes:u8.length,createdAt:firebase.firestore.FieldValue.serverTimestamp()}).catch(fsFail);
+    db.collection(TTS_COL).doc(id).set({mp3:firebase.firestore.Blob.fromUint8Array(u8),voice:TTS_VOICE,rate:rate,gen:TTS_GEN,bytes:u8.length,createdAt:firebase.firestore.FieldValue.serverTimestamp()}).catch(fsFail);
   }
   return u8;
 }
@@ -704,6 +754,28 @@ function stopAudioPlayback(){
 }
 function exitAudio(){if(S.audio)S.audio.run++;stopAudioPlayback();set({screen:"subjectMemo",audio:null})}
 
+// 🧹 예전 음성 정리: gen 표시가 없는(읽기용 문장 전) 음성 파일만 지움. 지워도 필요하면 다시 만들어짐
+var _ttsCleaning=false;
+async function cleanOldTts(){
+  if(_ttsCleaning)return;
+  if(!window.confirm("예전 버전으로 만든 음성 파일을 서버에서 지울까? 지금 버전 음성은 남고, 지운 건 되살릴 수 없어 (필요하면 다시 만들어짐)."))return;
+  _ttsCleaning=true;var del=0,seen=0,last=null;
+  try{
+    while(true){
+      var q=db.collection(TTS_COL).orderBy(firebase.firestore.FieldPath.documentId()).limit(40);
+      if(last)q=q.startAfter(last);
+      var snap=await q.get();if(snap.empty)break;
+      var batch=db.batch(),n=0;
+      snap.docs.forEach(function(d){seen++;if(d.data().gen!==TTS_GEN){batch.delete(d.ref);n++}});
+      if(n){await batch.commit();del+=n}
+      last=snap.docs[snap.docs.length-1];
+      toast("🧹 정리 중… "+seen+"개 확인, "+del+"개 지움");
+      if(snap.size<40)break;
+    }
+    toast("🧹 예전 음성 "+del+"개 지웠어 (남은 "+(seen-del)+"개)");
+  }catch(e){console.error(e);toast("정리 오류: "+(e.message||e)+" — 지금까지 "+del+"개 지움")}
+  _ttsCleaning=false;
+}
 async function buildAudio(){
   var A=S.audio;if(!A)return;
   var run=++A.run;
@@ -717,10 +789,13 @@ async function buildAudio(){
     var makeCard=async function(c){
       var parts=[],secs=0;
       var add=function(cl){parts.push.apply(parts,cl.frames);secs+=cl.secs};
-      var q=ttsClean(c.question),a=ttsAnswer(c.answer),x=AP.exp?ttsClean(c.explanation):"";
-      if(q)add(parseMp3(await getClip(ssmlText("문제. "+q),rate,stat)));
-      if(a){add(silFrames(AP.gapQA));add(parseMp3(await getClip(ssmlText("정답. "+a),rate,stat)))}
-      if(x){add(silFrames(1));add(parseMp3(await getClip(ssmlText("해설. "+x),rate,stat)))}
+      var sp=spokenOf(c);
+      var q=sp&&sp.q?ttsClean(sp.q):ttsPlain(c.question);
+      var a=sp&&sp.a?ttsClean(sp.a):ttsAnswer(c.answer);
+      var x=AP.exp?(sp?ttsClean(sp.x||""):ttsPlain(c.explanation)):"";
+      if(q)add(parseMp3(await getClip(ssmlText("문제입니다. "+q),rate,stat)));
+      if(a){add(silFrames(AP.gapQA));add(parseMp3(await getClip(ssmlText("정답입니다. "+a),rate,stat)))}
+      if(x){add(silFrames(1));add(parseMp3(await getClip(ssmlText("해설입니다. "+x),rate,stat)))}
       return{frames:parts,secs:secs};
     };
     var gap=silFrames(AP.gapCard);
@@ -824,7 +899,8 @@ function renderAudio(){
       ]),
       A.err?p("⚠️ "+A.err,{color:"#fca5a5",fontSize:"13px",marginBottom:"12px"}):null,
       btn("▶ 시작","#fde68a","#1e1b4b",buildAudio,{borderRadius:"16px",fontSize:"16px",padding:"15px"}),
-      p("시작 후 화면을 꺼도 계속 재생되고, 정한 시간이 되면 자동으로 멈춰요.",{color:W+".45)",fontSize:"11px",marginTop:"10px",textAlign:"center"})
+      p("시작 후 화면을 꺼도 계속 재생되고, 정한 시간이 되면 자동으로 멈춰요.",{color:W+".45)",fontSize:"11px",marginTop:"10px",textAlign:"center"}),
+      el("button",{style:{display:"block",margin:"14px auto 0",background:"none",border:"none",color:W+".45)",fontSize:"12px",textDecoration:"underline",cursor:"pointer"},onClick:cleanOldTts},"🧹 예전 음성 파일 지우기")
     ]);
   }else if(A.state==="building"){
     var target=AP.timer*60;
@@ -1205,10 +1281,25 @@ function renderManage(){
   return div("page gbg",[card]);
 }
 
+function spokenBox(c,form){
+  var e=(c&&c.id&&S.spoken&&S.spoken[c.id])||null;var valid=e&&c.id&&e.h===cardHash(c);
+  var init={q:e?e.q||"":"",a:e?e.a||"":"",x:e?e.x||"":""};
+  form._spoken={q:init.q,a:init.a,x:init.x,changed:false};
+  var box=el("details",{style:{background:"#f8fafc",borderRadius:"12px",padding:"8px 12px",marginBottom:"12px"}});
+  box.appendChild(el("summary",{style:{fontSize:"12px",fontWeight:"700",color:"#64748b",cursor:"pointer"}},"🔊 읽기용 문장 (오디오 모드)"+(e?(e.by==="me"?" · 내가 고침":" · Claude")+(valid?"":" · 원문이 바뀌어 다시 만들 예정"):" · 아직 없음")));
+  box.appendChild(p("오디오 모드에서만 이 문장으로 읽어. 비워 두면 그날 밤 Claude가 만들고, 여기서 고치면 Claude가 덮어쓰지 않아.",{fontSize:"11px",color:"#94a3b8",margin:"6px 0"}));
+  [["q","문제"],["a","정답"],["x","해설"]].forEach(function(k){
+    box.appendChild(el("label",{style:{fontSize:"11px",fontWeight:"700",color:"#64748b",display:"block",margin:"6px 0 2px"}},k[1]));
+    var t=el("textarea",{className:"inp",rows:"2",style:{resize:"vertical",lineHeight:"1.6",fontSize:"13px"}});t.value=init[k[0]];
+    t.addEventListener("input",function(ev){form._spoken[k[0]]=ev.target.value;form._spoken.changed=true});
+    box.appendChild(t);
+  });
+  return box;
+}
 function renderAddEdit(){
   var isEdit=!!(S.editCard&&S.editCard.id&&S.cards.find(function(c){return c.id===S.editCard.id}));
   var c=S.editCard||{};
-  var form={question:c.question||"",answer:wrapMarks(c),type:c.type||"판례",subject:c.subject==="민법"?"민사법":(c.subject||"민사법"),keywords:c.keywords||"",explanation:c.explanation||"",hint:c.hint||""};
+  var form={question:c.question||"",answer:cardMarked(c)?wrapMarks(c):(c.answer||""),type:c.type||"판례",subject:c.subject==="민법"?"민사법":(c.subject||"민사법"),keywords:c.keywords||"",explanation:c.explanation||"",hint:c.hint||""};
   function field(label,key,multi,rows){
     var wrap=el("div",{style:{marginBottom:"12px"}});
     wrap.appendChild(el("label",{style:{fontSize:"12px",fontWeight:"700",color:"#64748b",display:"block",marginBottom:"4px"}},label));
@@ -1245,7 +1336,7 @@ function renderAddEdit(){
   kwWrap.appendChild(kwInp);kwWrap.appendChild(kwDrop);
   var card=div("card",[
     el("div",{style:{display:"flex",alignItems:"center",gap:"10px",marginBottom:"20px"}},[el("span",{style:{fontSize:"22px"}},isEdit?"✏️":"➕"),el("h2",{style:{fontSize:"18px",fontWeight:"800",color:"#1e293b",flex:"1"}},isEdit?"문제 수정":"새 문제 추가")]),
-    subjWrap,field("문제 (앞면)","question",true,3),field("정답 (뒷면)","answer",true,4),p("💡 답안에 그대로 쓸 어구는 **이렇게** 감싸면 빈칸 모드에서 가려져. 안 감싸면 그날 밤 Claude가 골라 줘.",{fontSize:"11px",color:"#94a3b8",marginTop:"-6px",marginBottom:"12px"}),typeWrap,kwWrap,
+    subjWrap,field("문제 (앞면)","question",true,3),field("정답 (뒷면)","answer",true,4),p("💡 답안에 그대로 쓸 어구는 **이렇게** 감싸면 빈칸 모드에서 가려져. 안 감싸면 그날 밤 Claude가 골라 줘.",{fontSize:"11px",color:"#94a3b8",marginTop:"-6px",marginBottom:"12px"}),spokenBox(c,form),typeWrap,kwWrap,
     field("해설","explanation",true,3),field("힌트","hint"),
     btn(isEdit?"수정 완료":"문제 추가","#7c3aed","#fff",function(){if(!form.question.trim()||!form.answer.trim()){toast("문제와 정답은 필수입니다.");return}saveCard(form)},{borderRadius:"14px",marginBottom:"8px"}),
     btn("취소","#f1f5f9","#374151",function(){set({screen:isEdit?"manage":"home",editCard:null})},{borderRadius:"14px",fontSize:"13px"})
